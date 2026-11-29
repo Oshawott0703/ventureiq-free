@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import importlib
 import io
 import re
 import zipfile
 import logging
+import time
 from datetime import date
 from typing import Dict, List
 
@@ -11,8 +13,8 @@ from product_builder import (
     build_blank_product_pack, build_calendar, build_captions, build_hooks,
     build_pack_markdown, build_starter_pack_pdf, csv_bytes,
 )
+from auth_flow import PendingFlows, SessionStorage, flow_redirect_url
 
-    
 import streamlit as st
 from supabase import create_client
 
@@ -23,21 +25,15 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+logging.basicConfig(level=logging.INFO)
+
 SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
 SUPABASE_KEY = st.secrets.get("SUPABASE_KEY", "")
+# Where visitors are sent back to after signing in. Override with APP_URL in
+# Streamlit secrets if the app ever moves (or to test locally).
+APP_URL = st.secrets.get("APP_URL", "https://ventureiq-free-epcyw9t6vgynvkwyejerhi.streamlit.app/")
 
-supabase = None
-
-if SUPABASE_URL and SUPABASE_KEY:
-    try:
-        supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-        st.sidebar.success("Supabase connected!")
-    except Exception:
-        st.sidebar.error("Supabase connection failed. Check your configuration.")
-else:
-    st.sidebar.warning("Supabase credentials missing.")
-
-logging.basicConfig(level=logging.INFO)
+OAUTH_PROVIDERS = [("google", "Google"), ("github", "GitHub"), ("discord", "Discord")]
 
 
 # -----------------------------
@@ -104,138 +100,324 @@ if "latest_client_pack" not in st.session_state:
 if "sales" not in st.session_state:
     st.session_state.sales = []
 
+
 # -----------------------------
 # VentureIQ authentication
 # -----------------------------
-# Restore an existing Supabase session after Streamlit reruns.
-saved_session = st.session_state.get("ventureiq_auth")
-if saved_session and supabase is not None:
-    try:
-        restored = supabase.auth.set_session(
-            saved_session["access_token"],
-            saved_session["refresh_token"],
-        )
-        if restored.session:
-            st.session_state.ventureiq_auth = {
-                "access_token": restored.session.access_token,
-                "refresh_token": restored.session.refresh_token,
-            }
-    except Exception:
-        st.session_state.pop("ventureiq_auth", None)
+@st.cache_resource
+def get_pending_flows() -> PendingFlows:
+    """Server-side memory of sign-ins in progress (shared, but each entry is single-use)."""
+    return PendingFlows()
 
-# Handle the PKCE callback after a Google, GitHub or Discord sign-in.
-if supabase is not None:
-    auth_code = st.query_params.get("code")
-    if auth_code:
+
+def _client_options(storage):
+    """Build Supabase client options, tolerating different supabase-py versions."""
+    options_class = None
+    for module_name, class_name in (
+        ("supabase", "SyncClientOptions"),
+        ("supabase.lib.client_options", "SyncClientOptions"),
+        ("supabase", "ClientOptions"),
+        ("supabase.lib.client_options", "ClientOptions"),
+    ):
         try:
-            response = supabase.auth.exchange_code_for_session(auth_code)
-            if response.session:
-                st.session_state.ventureiq_auth = {
-                    "access_token": response.session.access_token,
-                    "refresh_token": response.session.refresh_token,
-                }
-                st.query_params.clear()
-                st.rerun()
-        except Exception:
-            st.error("Sign-in could not be completed. Please try again.")
+            options_class = getattr(importlib.import_module(module_name), class_name)
+            break
+        except (ImportError, AttributeError):
+            continue
+    if options_class is None:
+        raise ImportError("Could not find the Supabase ClientOptions class.")
+    try:
+        return options_class(storage=storage, flow_type="pkce", auto_refresh_token=False)
+    except TypeError:
+        return options_class(storage=storage)
 
-if "show_login_dialog" not in st.session_state:
-    st.session_state.show_login_dialog = False
+
+def get_supabase():
+    """Return THIS visitor's own Supabase client.
+
+    It is created once per Streamlit session and kept in session_state, so
+    (a) one visitor's login can never leak into another visitor's session, and
+    (b) the client is not rebuilt on every rerun.
+    """
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        return None
+    client = st.session_state.get("_sb_client")
+    if client is not None:
+        return client
+    try:
+        storage = SessionStorage()
+        client = create_client(SUPABASE_URL, SUPABASE_KEY, options=_client_options(storage))
+    except Exception:
+        logging.exception("Could not create the Supabase client")
+        st.session_state["_sb_failed"] = True
+        return None
+    st.session_state["_sb_client"] = client
+    st.session_state["_sb_storage"] = storage
+    st.session_state.pop("_sb_failed", None)
+    return client
+
+
+def is_signed_in() -> bool:
+    return bool(st.session_state.get("ventureiq_auth"))
+
+
+def finish_sign_in(session) -> None:
+    user = getattr(session, "user", None)
+    st.session_state.ventureiq_auth = {
+        "access_token": session.access_token,
+        "refresh_token": session.refresh_token,
+        "email": getattr(user, "email", "") or "",
+    }
+
+
+def notify(kind: str, message: str) -> None:
+    """Queue a message that is shown once, at the top of the next page render."""
+    st.session_state.auth_notice = (kind, message)
+
+
+def remember_verifier(flow_id: str) -> None:
+    """Save the PKCE verifier the client just created so it survives the redirect."""
+    storage = st.session_state.get("_sb_storage")
+    verifier = storage.find_code_verifier() if storage else None
+    if verifier:
+        get_pending_flows().save(flow_id, verifier)
+
+
+def start_oauth(provider: str) -> str:
+    """Build the provider sign-in link for one provider."""
+    client = get_supabase()
+    flow_id = get_pending_flows().new_flow_id()
+    result = client.auth.sign_in_with_oauth({
+        "provider": provider,
+        "options": {"redirect_to": flow_redirect_url(APP_URL, flow_id)},
+    })
+    remember_verifier(flow_id)
+    return result.url
+
+
+def get_oauth_urls() -> dict:
+    """Sign-in links for every provider, reused for up to 10 minutes."""
+    cached = st.session_state.get("_oauth_urls")
+    if cached and time.time() - cached["made"] < 600:
+        return cached["urls"]
+    urls = {}
+    for provider, _label in OAUTH_PROVIDERS:
+        try:
+            urls[provider] = start_oauth(provider)
+        except Exception:
+            logging.exception("Could not start %s sign-in", provider)
+            urls[provider] = None
+    if all(urls.values()):
+        st.session_state["_oauth_urls"] = {"made": time.time(), "urls": urls}
+    return urls
+
+
+def handle_auth_callback() -> None:
+    """Finish a Google / GitHub / Discord sign-in (or email confirmation) after the redirect back."""
+    code = st.query_params.get("code")
+    flow_id = st.query_params.get("flow")
+    provider_error = st.query_params.get("error_description") or st.query_params.get("error")
+    if not (code or provider_error):
+        return
+
+    # Clear the address bar FIRST. A code can only be used once, so a failed
+    # attempt must never be retried on every rerun.
+    st.query_params.clear()
+
+    if provider_error and not code:
+        notify("error", "Sign-in was cancelled or refused by the provider. Please try again.")
+        return
+
+    client = get_supabase()
+    if client is None:
+        notify("error", "Sign-in is temporarily unavailable. Please try again later.")
+        return
+
+    verifier = get_pending_flows().take(flow_id) if flow_id else None
+    if not verifier:
+        notify(
+            "info",
+            "That sign-in link has expired or was opened in a different browser. "
+            "If you just confirmed your email, sign in with your email and password. "
+            "Otherwise, please try again.",
+        )
+        return
+
+    try:
+        response = client.auth.exchange_code_for_session({
+            "auth_code": code,
+            "code_verifier": verifier,
+        })
+    except Exception:
+        logging.exception("Sign-in code exchange failed")
+        notify("error", "Sign-in could not be completed. Please try again.")
+        return
+
+    if response.session:
+        finish_sign_in(response.session)
+        notify("success", "You're signed in. Welcome to VentureIQ!")
+        st.rerun()
+    else:
+        notify("error", "Sign-in could not be completed. Please try again.")
+
+
+def has_unsaved_work() -> bool:
+    messages = st.session_state.get("ai_messages", [])
+    return bool(
+        st.session_state.get("latest_pack")
+        or st.session_state.get("latest_client_pack")
+        or st.session_state.get("sales")
+        or len(messages) > 1
+    )
+
+
+def sign_out_and_clear() -> None:
+    """Sign out, drop this visitor's client, and clear the work held in this session."""
+    client = st.session_state.get("_sb_client")
+    if client is not None:
+        try:
+            client.auth.sign_out({"scope": "local"})
+        except Exception:
+            logging.exception("Supabase sign-out failed")
+    for key in ("ventureiq_auth", "_sb_client", "_sb_storage", "_oauth_urls", "ai_messages"):
+        st.session_state.pop(key, None)
+    st.session_state.latest_pack = None
+    st.session_state.latest_client_pack = None
+    st.session_state.sales = []
+
 
 def require_login() -> bool:
-    """Open the login prompt when a signed-out visitor tries a protected action."""
-    if st.session_state.get("ventureiq_auth"):
+    """For a signed-out visitor, ask them to log in first (Login / Cancel)."""
+    if is_signed_in():
         return True
-    st.session_state.show_login_dialog = True
+    st.session_state.auth_prompt = "gate"
     st.rerun()
     return False
+
+
+@st.dialog("Login required")
+def login_required_dialog():
+    st.write("you need to be logged in to do this action")
+    login_col, cancel_col = st.columns(2)
+    with login_col:
+        if st.button("Login", key="gate_login", type="primary", use_container_width=True):
+            st.session_state.auth_prompt = "login"
+            st.rerun()
+    with cancel_col:
+        if st.button("Cancel", key="gate_cancel", use_container_width=True):
+            st.rerun()
+
+
+@st.dialog("Sign out?")
+def sign_out_dialog():
+    st.write(
+        "Signing out clears the work in this session: your Starter Pack, client plan, "
+        "sales entries and chat. Download anything you want to keep first."
+    )
+    confirm_col, stay_col = st.columns(2)
+    with confirm_col:
+        if st.button("Sign out and clear", key="signout_confirm", type="primary", use_container_width=True):
+            sign_out_and_clear()
+            st.rerun()
+    with stay_col:
+        if st.button("Stay signed in", key="signout_cancel", use_container_width=True):
+            st.rerun()
+
 
 @st.dialog("Sign in to VentureIQ")
 def login_dialog():
     st.write("Sign in to create and manage your VentureIQ work.")
-    if supabase is None:
+    client = get_supabase()
+    if client is None:
         st.error("Sign-in is temporarily unavailable. Please check the Supabase connection.")
         return
 
     st.markdown("**Continue with**")
-    oauth_columns = st.columns(3)
-    for column, provider, label in zip(
-        oauth_columns,
-        ["google", "github", "discord"],
-        ["Google", "GitHub", "Discord"],
-    ):
+    oauth_urls = get_oauth_urls()
+    for column, (provider, label) in zip(st.columns(len(OAUTH_PROVIDERS)), OAUTH_PROVIDERS):
         with column:
-            if st.button(label, key=f"oauth_{provider}", use_container_width=True):
-                try:
-                    result = supabase.auth.sign_in_with_oauth({
-                        "provider": provider,
-                        "options": {"redirect_to": "https://ventureiq-free-epcyw9t6vgynvkwyejerhi.streamlit.app/"},
-                    })
-                    st.link_button("Continue to " + label, result.url, use_container_width=True)
-                except Exception:
-                    st.error(f"{label} sign-in could not be started. Check its Supabase provider settings.")
-
-    st.divider()
-    st.markdown("**✉️ Continue with email**")
-    email_login_tab, email_signup_tab = st.tabs(["Sign in", "Create account"])
-
-    with email_login_tab:
-        with st.form("ventureiq_login"):
-            login_email = st.text_input("Email address", key="login_email")
-            login_password = st.text_input("Password", type="password", key="login_password")
-            login_submitted = st.form_submit_button("Sign in", use_container_width=True)
-        if login_submitted:
-            try:
-                response = supabase.auth.sign_in_with_password({
-                    "email": login_email.strip(),
-                    "password": login_password,
-                })
-                if response.session:
-                    st.session_state.ventureiq_auth = {
-                        "access_token": response.session.access_token,
-                        "refresh_token": response.session.refresh_token,
-                    }
-                    st.session_state.show_login_dialog = False
-                    st.rerun()
-                else:
-                    st.error("Sign-in did not return a session.")
-            except Exception:
-                st.error("Sign-in failed. Check your email and password.")
-
-    with email_signup_tab:
-        with st.form("ventureiq_signup"):
-            signup_email = st.text_input("Email address", key="signup_email")
-            signup_password = st.text_input("Create password", type="password", key="signup_password")
-            confirm_password = st.text_input("Confirm password", type="password", key="confirm_password")
-            signup_submitted = st.form_submit_button("Create account", use_container_width=True)
-        if signup_submitted:
-            if not signup_email.strip() or not signup_password:
-                st.error("Please enter an email address and password.")
-            elif len(signup_password) < 8:
-                st.error("Your password must be at least 8 characters.")
-            elif signup_password != confirm_password:
-                st.error("Your passwords do not match.")
+            url = oauth_urls.get(provider)
+            if url:
+                st.link_button(label, url, use_container_width=True)
             else:
+                st.button(label, key=f"oauth_off_{provider}", disabled=True, use_container_width=True)
+    st.caption("The provider opens in a new tab. You'll be signed in to VentureIQ in that tab.")
+
+    with st.expander("✉️ Continue with email"):
+        email_login_tab, email_signup_tab = st.tabs(["Sign in", "Create account"])
+
+        with email_login_tab:
+            with st.form("ventureiq_login"):
+                login_email = st.text_input("Email address", key="login_email")
+                login_password = st.text_input("Password", type="password", key="login_password")
+                login_submitted = st.form_submit_button("Sign in", use_container_width=True)
+            if login_submitted:
                 try:
-                    response = supabase.auth.sign_up({
-                        "email": signup_email.strip(),
-                        "password": signup_password,
+                    response = client.auth.sign_in_with_password({
+                        "email": login_email.strip(),
+                        "password": login_password,
                     })
                     if response.session:
-                        st.session_state.ventureiq_auth = {
-                            "access_token": response.session.access_token,
-                            "refresh_token": response.session.refresh_token,
-                        }
-                        st.session_state.show_login_dialog = False
-                        st.success("Account created!")
+                        finish_sign_in(response.session)
                         st.rerun()
                     else:
-                        st.success("Account created! Check your email to confirm your address before signing in.")
+                        st.error("Sign-in did not return a session.")
                 except Exception as exc:
-                    st.error(f"Account creation failed: {exc}")
+                    if "not confirmed" in str(exc).lower():
+                        st.error("Please confirm your email address first. Check your inbox for the confirmation link.")
+                    else:
+                        st.error("Sign-in failed. Check your email and password.")
 
-if st.session_state.show_login_dialog:
+        with email_signup_tab:
+            with st.form("ventureiq_signup"):
+                signup_email = st.text_input("Email address", key="signup_email")
+                signup_password = st.text_input("Create password", type="password", key="signup_password")
+                confirm_password = st.text_input("Confirm password", type="password", key="confirm_password")
+                signup_submitted = st.form_submit_button("Create account", use_container_width=True)
+            if signup_submitted:
+                if not signup_email.strip() or not signup_password:
+                    st.error("Please enter an email address and password.")
+                elif len(signup_password) < 8:
+                    st.error("Your password must be at least 8 characters.")
+                elif signup_password != confirm_password:
+                    st.error("Your passwords do not match.")
+                else:
+                    try:
+                        flow_id = get_pending_flows().new_flow_id()
+                        response = client.auth.sign_up({
+                            "email": signup_email.strip(),
+                            "password": signup_password,
+                            "options": {"email_redirect_to": flow_redirect_url(APP_URL, flow_id)},
+                        })
+                        remember_verifier(flow_id)
+                        if response.session:
+                            finish_sign_in(response.session)
+                            st.rerun()
+                        else:
+                            st.success("Account created! Check your email to confirm your address, then sign in.")
+                    except Exception as exc:
+                        st.error(f"Account creation failed: {exc}")
+
+
+# Finish any sign-in that is returning from Google / GitHub / Discord / email.
+supabase = get_supabase()
+handle_auth_callback()
+
+# Show a one-time message (for example "You're signed in") at the top of the page.
+_notice = st.session_state.pop("auth_notice", None)
+if _notice:
+    _kind, _message = _notice
+    {"success": st.success, "error": st.error}.get(_kind, st.info)(_message)
+
+# Open whichever sign-in prompt was requested. Popping the flag means a prompt
+# closed with the X button does not pop back up on the next click.
+_prompt = st.session_state.pop("auth_prompt", None)
+if _prompt == "gate":
+    login_required_dialog()
+elif _prompt == "login":
     login_dialog()
+elif _prompt == "signout":
+    sign_out_dialog()
 
 # -----------------------------
 # Pack helpers
@@ -330,18 +512,22 @@ def build_service_proposal(
 with st.sidebar:
     st.markdown("## 🚀 VentureIQ")
     st.caption("Think smarter. Build bigger.")
-    if st.session_state.get("ventureiq_auth"):
-        st.success("Signed in")
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        st.warning("Supabase credentials missing.")
+    elif st.session_state.get("_sb_failed"):
+        st.error("Supabase connection failed. Check your configuration.")
+    if is_signed_in():
+        _email = st.session_state.ventureiq_auth.get("email")
+        st.success(f"Signed in as {_email}" if _email else "Signed in")
         if st.button("Sign out", use_container_width=True):
-            try:
-                supabase.auth.sign_out()
-            except Exception:
-                st.warning("Your session could not be cleared from Supabase. Please refresh.")
-            st.session_state.pop("ventureiq_auth", None)
+            if has_unsaved_work():
+                st.session_state.auth_prompt = "signout"
+            else:
+                sign_out_and_clear()
             st.rerun()
     else:
         if st.button("✉️ Email / Sign in", use_container_width=True):
-            st.session_state.show_login_dialog = True
+            st.session_state.auth_prompt = "login"
             st.rerun()
     page = st.radio(
         "Workspace",
