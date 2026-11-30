@@ -323,7 +323,7 @@ def sign_out_and_clear() -> None:
             client.auth.sign_out({"scope": "local"})
         except Exception:
             logging.exception("Supabase sign-out failed")
-    for key in ("ventureiq_auth", "_sb_client", "_sb_storage", "_oauth_urls", "ai_messages"):
+    for key in ("ventureiq_auth", "_sb_client", "_sb_storage", "_oauth_urls", "ai_messages", "pending_chat_prompt"):
         st.session_state.pop(key, None)
     st.session_state.latest_pack = None
     st.session_state.latest_client_pack = None
@@ -371,6 +371,8 @@ def sign_out_dialog():
 @st.dialog("Sign in to VentureIQ")
 def login_dialog():
     st.write("Sign in to create and manage your VentureIQ work.")
+    if st.session_state.get("pending_chat_prompt"):
+        st.caption("Your chat message is saved and will be sent once you sign in with email.")
     client = get_supabase()
     if client is None:
         st.error("Sign-in is temporarily unavailable. Please check the Supabase connection.")
@@ -462,6 +464,9 @@ if _notice:
 # Open whichever sign-in prompt was requested. Popping the flag means a prompt
 # closed with the X button does not pop back up on the next click.
 _prompt = st.session_state.pop("auth_prompt", None)
+# A saved chat message is only kept while the visitor is in the middle of signing in.
+if _prompt not in ("gate", "login") and not is_signed_in():
+    st.session_state.pop("pending_chat_prompt", None)
 if _prompt == "gate":
     login_required_dialog()
 elif _prompt == "login":
@@ -599,6 +604,41 @@ with st.sidebar:
 # -----------------------------
 # Free built-in VentureIQ assistant
 # -----------------------------
+_GREETING_ANCHORS = {"hi", "hello", "hey", "heya", "hiya", "yo", "gday", "howdy", "sup", "morning", "afternoon", "evening", "whats", "how"}
+_GREETING_WORDS = _GREETING_ANCHORS | {"there", "everyone", "all", "mate", "ventureiq", "good", "are", "you", "up", "is", "going", "it", "doing"}
+_THANKS_ANCHORS = {"thanks", "thank", "thx", "cheers", "ta"}
+_THANKS_WORDS = _THANKS_ANCHORS | {"you", "so", "much", "very", "a", "lot", "heaps", "ventureiq"}
+_BYE_ANCHORS = {"bye", "goodbye", "cya", "later"}
+_BYE_WORDS = _BYE_ANCHORS | {"see", "you", "ya", "soon", "ventureiq"}
+_OKAY_ANCHORS = {"ok", "okay", "cool", "great", "nice", "awesome", "perfect", "alright"}
+_OKAY_WORDS = _OKAY_ANCHORS | {"thanks", "got", "it", "sure", "ventureiq"}
+
+
+def small_talk_reply(prompt: str) -> str | None:
+    """Reply to a bare greeting, thanks or goodbye. Returns None for real questions.
+
+    Only messages made up *entirely* of small-talk words count, so "hi, write me a
+    caption" is still treated as a real question and is never swallowed here.
+    """
+    cleaned = prompt.lower().replace("'", "").replace("\u2019", "")
+    words = re.sub(r"[^a-z ]", " ", cleaned).split()
+    if not words or len(words) > 5:
+        return None
+    word_set = set(words)
+    if word_set & _THANKS_ANCHORS and word_set <= _THANKS_WORDS:
+        return "You're welcome! Let me know if you'd like help with anything else."
+    if word_set & _BYE_ANCHORS and word_set <= _BYE_WORDS:
+        return "See you later! Download anything you want to keep, because work in this session can reset."
+    if word_set & _GREETING_ANCHORS and word_set <= _GREETING_WORDS:
+        return (
+            "Hi there! 👋 I'm the VentureIQ assistant. I can help with business ideas, marketing plans, "
+            "captions, content calendars and pricing basics. What would you like to work on?"
+        )
+    if word_set & _OKAY_ANCHORS and word_set <= _OKAY_WORDS:
+        return "Great! Ask me anything else about business ideas, captions, content plans or pricing."
+    return None
+
+
 def ventureiq_reply(prompt: str) -> str:
     """Create guided replies locally using rules and the user's latest starter pack."""
     question = prompt.lower().strip()
@@ -753,47 +793,6 @@ def ventureiq_web_search(query: str) -> list:
         raise RuntimeError(
             f"Public web search failed ({type(exc).__name__})."
         ) from exc
-    """Search several public search backends, without a paid API key."""
-    from ddgs import DDGS
-
-    # A comma-separated backend list lets DDGS try alternative public search
-    # providers when one is temporarily blocked, rate-limited or unavailable.
-    # These providers do not offer a guaranteed uptime or fixed free quota.
-    backend_groups = [
-        "auto",
-        "duckduckgo,brave,bing,google,yahoo,mojeek",
-    ]
-    last_error = None
-
-    for backend_group in backend_groups:
-        try:
-            raw_results = DDGS(timeout=8).text(
-                query,
-                region="au-en",
-                safesearch="moderate",
-                max_results=7,
-                backend=backend_group,
-            )
-            clean_results = []
-            for item in raw_results or []:
-                title = str(item.get("title", "Untitled result")).strip()
-                snippet = str(item.get("body", "No preview available.")).strip()
-                url = str(item.get("href", "")).strip()
-                if url.startswith(("https://", "http://")):
-                    clean_results.append({
-                        "title": title[:240],
-                        "snippet": snippet[:900],
-                        "url": url,
-                    })
-            if clean_results:
-                return clean_results[:5]
-        except Exception as exc:
-            last_error = exc
-
-    # Raise the last provider error so the UI can show its normal friendly message.
-    if last_error:
-        raise RuntimeError("All public search backends were unavailable") from last_error
-    return []
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -961,11 +960,19 @@ def render_personal_ai_chatbot() -> None:
             render_chat_message(message)
 
         prompt = st.chat_input("Ask VentureIQ a question...", key="ventureiq_chat_input")
+        if prompt and not is_signed_in():
+            # Keep what they typed while they sign in; it is sent once they are signed in.
+            st.session_state.pending_chat_prompt = prompt
+        elif not prompt and is_signed_in():
+            prompt = st.session_state.pop("pending_chat_prompt", None)
         if prompt:
             if not require_login():
                 st.stop()
             st.session_state.ai_messages.append({"role": "user", "content": prompt})
-            if web_search_on:
+            small_talk = small_talk_reply(prompt)
+            if small_talk is not None:
+                st.session_state.ai_messages.append({"role": "assistant", "content": small_talk})
+            elif web_search_on:
                 try:
                     with st.spinner("Searching the web..."):
                         results = ventureiq_web_search(prompt)
