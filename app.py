@@ -13,6 +13,7 @@ import logging
 import time
 from datetime import date, datetime, timezone
 from typing import Dict, List
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from product_builder import (
     build_blank_product_pack, build_calendar, build_captions, build_hooks,
@@ -40,12 +41,21 @@ APP_URL = st.secrets.get("APP_URL", "https://ventureiq-free-epcyw9t6vgynvkwyejer
 
 OAUTH_PROVIDERS = [("google", "Google"), ("github", "GitHub"), ("discord", "Discord")]
 
+# Starter Pack pricing. The real free-pack limit is enforced inside Supabase (see
+# starter_pack_limit.sql); FREE_STARTER_PACKS is only used for the message shown to
+# visitors who aren't signed in. The Stripe Payment Links go in Streamlit secrets:
+# PAYMENT_LINK (Starter Pack, $10) and CUSTOM_PAYMENT_LINK (Custom Content Pack, $12).
+FREE_STARTER_PACKS = 2
+STARTER_PACK_PRICE_AUD = 10
+FREE_CUSTOM_PACKS = 2
+CUSTOM_PACK_PRICE_AUD = 12
+
 # "Stay signed in after a refresh": the browser keeps a cookie holding only the
 # Supabase refresh token, and signing out deletes it.
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "saving-v2 (2026-12-02)"   # shown at the bottom of the sidebar
+APP_BUILD = "packs-v2 (2026-12-02)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -501,6 +511,16 @@ def debug_report() -> str:
         f"saving status: {st.session_state.get('_ws_status', 'not started')}",
         f"saved row exists: {'yes' if st.session_state.get('_ws_row_exists') else 'no'}",
         f"last saving error: {st.session_state.get('_ws_error') or 'none'}",
+        *[
+            f"{key} balance: " + (
+                "unknown" if not (st.session_state.get("_pack_status") or {}).get(key) else
+                "free left %s, paid credits %s" % (
+                    st.session_state["_pack_status"][key][1].get("free_left"),
+                    st.session_state["_pack_status"][key][1].get("paid_credits"),
+                )
+            )
+            for key in PACK_PRODUCTS
+        ],
         "recent events:",
     ]
     lines += st.session_state.get("_login_debug") or ["  (none yet)"]
@@ -759,6 +779,123 @@ def has_unsaved_work() -> bool:
     return has_session_work() and not is_work_saved()
 
 
+# -----------------------------
+# Free packs, then paid (limits are enforced in Supabase, not here)
+# -----------------------------
+# Each product has its own balance in Supabase (starter_pack_limit.sql and
+# custom_pack_limit.sql) and its own Stripe Payment Link in Streamlit secrets
+# (a Payment Link has one fixed price, so each product needs its own link).
+PACK_PRODUCTS = {
+    "starter": {
+        "name": "Starter Pack", "plural": "Starter Packs",
+        "price": STARTER_PACK_PRICE_AUD, "free": FREE_STARTER_PACKS,
+        "status_rpc": "starter_pack_status", "use_rpc": "use_starter_pack", "link_secret": "PAYMENT_LINK",
+    },
+    "custom": {
+        "name": "Custom Content Pack", "plural": "Custom Content Packs",
+        "price": CUSTOM_PACK_PRICE_AUD, "free": FREE_CUSTOM_PACKS,
+        "status_rpc": "custom_pack_status", "use_rpc": "use_custom_pack", "link_secret": "CUSTOM_PAYMENT_LINK",
+    },
+}
+
+
+def payment_url(product: str) -> str | None:
+    """This product's Stripe Payment Link with the person's id and email attached, or None if not set up."""
+    base = str(st.secrets.get(PACK_PRODUCTS[product]["link_secret"], "") or "").strip()
+    if not base.startswith("https://"):
+        return None
+    parts = urlparse(base)
+    query = dict(parse_qsl(parts.query))
+    auth = st.session_state.get("ventureiq_auth") or {}
+    if auth.get("user_id"):
+        query["client_reference_id"] = auth["user_id"]
+    if auth.get("email"):
+        query["prefilled_email"] = auth["email"]
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+
+def pack_status(product: str, force: bool = False) -> dict | None:
+    """This person's free / paid balance for a product (cached for 30 seconds). None if unknown."""
+    if not is_signed_in():
+        return None
+    cache = st.session_state.setdefault("_pack_status", {})
+    cached = cache.get(product)
+    if cached and not force and time.time() - cached[0] < 30:
+        return cached[1]
+    try:
+        client = get_db_client()
+        if client is None:
+            return None
+        data = client.rpc(PACK_PRODUCTS[product]["status_rpc"], {}).execute().data
+        if not isinstance(data, dict) or not data.get("signed_in"):
+            return None
+        cache[product] = (time.time(), data)
+        return data
+    except Exception as exc:
+        logging.warning("Could not read the %s balance: %s", product, exc)
+        _dbg(f"{product} balance check unavailable: {type(exc).__name__}")
+        return None
+
+
+def consume_pack(product: str) -> str | None:
+    """Use up one free (or paid) pack. Returns 'free', 'paid', 'blocked', or None if the check
+    could not be made (in which case the pack is allowed, so a hiccup never breaks the app)."""
+    try:
+        client = get_db_client()
+        if client is None:
+            return None
+        data = client.rpc(PACK_PRODUCTS[product]["use_rpc"], {}).execute().data
+        st.session_state.setdefault("_pack_status", {}).pop(product, None)
+        result = data.get("result") if isinstance(data, dict) else None
+        return result if result in ("free", "paid", "blocked") else None
+    except Exception as exc:
+        logging.warning("%s limit check failed: %s", product, exc)
+        _dbg(f"{product} limit check unavailable: {type(exc).__name__}")
+        return None
+
+
+def pack_blocked_notice(product: str) -> str:
+    return f"You've used your free {PACK_PRODUCTS[product]['plural']}, so this one wasn't created."
+
+
+def render_pack_paywall(product: str) -> None:
+    info = PACK_PRODUCTS[product]
+    with st.container(border=True):
+        st.markdown(f"### You've used your free {info['plural']}")
+        st.write(f"Each extra {info['name']} is **${info['price']} AUD**.")
+        url = payment_url(product)
+        if url:
+            st.link_button(f"Pay ${info['price']} for another pack", url, use_container_width=True)
+            st.caption("After you pay, your pack credit is added to your account. This can take a little while. Then press **Check my balance**.")
+            if st.button("Check my balance", key=f"check_balance_{product}"):
+                st.session_state.setdefault("_pack_status", {}).pop(product, None)
+                st.rerun()
+        else:
+            st.info("Paid packs aren't available yet. Please check back soon.")
+
+
+def render_pack_status(product: str) -> None:
+    """The 'you have N free packs left' note, or the paywall when there are none."""
+    info = PACK_PRODUCTS[product]
+    if not is_signed_in():
+        st.info(f"🎁 Your first {info['free']} {info['plural']} are free. After that, each pack is ${info['price']}.")
+        return
+    status = pack_status(product)
+    if not status:
+        return
+    free_left = int(status.get("free_left", 0))
+    paid = int(status.get("paid_credits", 0))
+    if not status.get("can_generate"):
+        render_pack_paywall(product)
+    elif free_left > 0:
+        label = info["name"] if free_left == 1 else info["plural"]
+        extra = f" and {paid} paid credit{'s' if paid != 1 else ''}" if paid else ""
+        st.info(f"🎁 You have {free_left} free {label} left{extra}.")
+    else:
+        label = info["name"] if paid == 1 else info["plural"]
+        st.info(f"You have {paid} paid {info['name']} credit{'s' if paid != 1 else ''}.")
+
+
 def sign_out_and_clear() -> None:
     """Sign out, drop this visitor's client, and clear the work held in this session."""
     client = st.session_state.get("_sb_client")
@@ -768,7 +905,7 @@ def sign_out_and_clear() -> None:
         except Exception:
             logging.exception("Supabase sign-out failed")
     for key in ("ventureiq_auth", "_sb_client", "_sb_storage", "_oauth_urls", "ai_messages", "pending_chat_prompt", "_cookie_state",
-                "_ws_status", "_ws_hash", "_ws_row_exists", "_ws_error", "_ws_load_attempts", "_ws_load_retry_at", "_ws_save_retry_at"):
+                "_pack_status", "_pack_notice_starter", "_pack_notice_custom", "_ws_status", "_ws_hash", "_ws_row_exists", "_ws_error", "_ws_load_attempts", "_ws_load_retry_at", "_ws_save_retry_at"):
         st.session_state.pop(key, None)
     # Stop a leftover cookie from signing the visitor straight back in, and delete it.
     st.session_state["_restore_done"] = True
@@ -1528,6 +1665,10 @@ if page == "Dashboard":
 elif page == "Create a Starter Pack":
     st.title("Create a Social Media Starter Pack")
     st.write("Create a polished 30-day content workbook with a PDF, editable calendar and caption bank. No API key required.")
+    _pack_notice = st.session_state.pop("_pack_notice_starter", None)
+    if _pack_notice:
+        st.warning(_pack_notice)
+    pack_status_slot = st.container()   # filled in below, after any new pack has been counted
 
     with st.form("starter_pack_form"):
         c1, c2 = st.columns(2)
@@ -1566,7 +1707,14 @@ elif page == "Create a Starter Pack":
             "captions": build_captions(business, business_type, audience, offer, benefit, topic, cta),
             "hooks": build_hooks(business, business_type, audience, offer, topic),
         }
+        # Count this pack against the person's free / paid balance (the database decides).
+        if consume_pack("starter") == "blocked":
+            st.session_state["_pack_notice_starter"] = pack_blocked_notice("starter")
+            st.rerun()
         st.session_state.latest_pack = pack
+
+    with pack_status_slot:
+        render_pack_status("starter")
 
     if st.session_state.latest_pack:
         pack = st.session_state.latest_pack
@@ -1622,6 +1770,10 @@ elif page == "Create a Starter Pack":
 elif page == "Custom Client Pack":
     st.title("Custom Client Pack")
     st.write("Prepare a starter content plan for a customer. Confirm the scope and price with them before starting paid work.")
+    _pack_notice = st.session_state.pop("_pack_notice_custom", None)
+    if _pack_notice:
+        st.warning(_pack_notice)
+    pack_status_slot = st.container()   # filled in below, after any new draft has been counted
 
     with st.form("client_pack_form"):
         c1, c2 = st.columns(2)
@@ -1646,7 +1798,7 @@ elif page == "Custom Client Pack":
     if client_submit:
         if not require_login():
             st.stop()
-        st.session_state.latest_client_pack = build_service_proposal(
+        draft = build_service_proposal(
             clean(client_business, "Client Business"),
             clean(client_type, "small business"),
             client_goal,
@@ -1655,6 +1807,14 @@ elif page == "Custom Client Pack":
             client_platforms,
             client_tone,
         )
+        # Count this draft against the person's free / paid balance (the database decides).
+        if consume_pack("custom") == "blocked":
+            st.session_state["_pack_notice_custom"] = pack_blocked_notice("custom")
+            st.rerun()
+        st.session_state.latest_client_pack = draft
+
+    with pack_status_slot:
+        render_pack_status("custom")
 
     if st.session_state.latest_client_pack:
         st.divider()
@@ -1679,16 +1839,16 @@ elif page == "Products & Pricing":
     p1, p2, p3 = st.columns(3)
     with p1:
         st.markdown("### Social Media Starter Pack")
-        st.markdown("## $7")
-        st.caption("Example test price · one-off download")
+        st.markdown(f"## ${STARTER_PACK_PRICE_AUD}")
+        st.caption(f"First {FREE_STARTER_PACKS} free per account · then ${STARTER_PACK_PRICE_AUD} AUD per pack")
         st.write("- 30-day content calendar")
         st.write("- 12 caption drafts")
         st.write("- 15 post hooks")
         st.write("- Publishing checklist and tracker")
     with p2:
         st.markdown("### Custom Content Pack")
-        st.markdown("## $30")
-        st.caption("Example test price · customised service")
+        st.markdown(f"## ${CUSTOM_PACK_PRICE_AUD}")
+        st.caption(f"First {FREE_CUSTOM_PACKS} free per account · then ${CUSTOM_PACK_PRICE_AUD} AUD per pack")
         st.write("- Custom 30-day content plan")
         st.write("- 12 tailored caption drafts")
         st.write("- Content formats and creative briefs")
@@ -1734,7 +1894,7 @@ elif page == "Sales Tracker":
     with st.form("sales_form"):
         sale_date = st.date_input("Sale date", value=date.today())
         product = st.selectbox("Product or service", ["Social Media Starter Pack", "Custom Content Pack", "Other"])
-        amount = st.number_input("Amount received (AUD)", min_value=0.0, value=7.0, step=1.0)
+        amount = st.number_input("Amount received (AUD)", min_value=0.0, value=float(STARTER_PACK_PRICE_AUD), step=1.0)
         reference = st.text_input("Order reference (optional)", "Example order 001")
         add_sale = st.form_submit_button("Add sale", type="primary", use_container_width=True)
 
