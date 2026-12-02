@@ -21,6 +21,11 @@ from product_builder import (
 )
 from auth_flow import PendingFlows, SessionStorage, flow_redirect_url
 
+try:
+    import legal_pages
+except Exception:   # the app still runs if legal_pages.py has not been uploaded yet
+    legal_pages = None
+
 import streamlit as st
 from supabase import create_client
 
@@ -50,12 +55,21 @@ STARTER_PACK_PRICE_AUD = 10
 FREE_CUSTOM_PACKS = 2
 CUSTOM_PACK_PRICE_AUD = 12
 
+# Terms of Service and Privacy Policy (text lives in legal_pages.py). Set CONTACT_EMAIL (and
+# optionally OPERATOR_NAME) in Streamlit secrets so the pages show who to contact.
+LEGAL_UPDATED = "2 December 2026"
+NAV_PAGES = [
+    "Dashboard", "Create a Starter Pack", "Custom Client Pack", "Products & Pricing", "Sales Tracker",
+    "Privacy Policy", "Terms of Service",
+]
+LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   # ?page=privacy / ?page=terms
+
 # "Stay signed in after a refresh": the browser keeps a cookie holding only the
 # Supabase refresh token, and signing out deletes it.
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "packs-v2 (2026-12-02)"   # shown at the bottom of the sidebar
+APP_BUILD = "legal-v1 (2026-12-02)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -508,6 +522,8 @@ def debug_report() -> str:
         f"cookie write attempts: {min(state.get('attempts', 0), 3)}",
         f"cookies the browser reports (names only): {_cookie_names()}",
         f"restore attempted: {'yes' if st.session_state.get('_restore_done') else 'no'}",
+        f"legal pages loaded: {'yes' if legal_pages is not None else 'NO (upload legal_pages.py)'}",
+        f"contact email set (CONTACT_EMAIL): {'yes' if contact_markdown().startswith('[') else 'NO'}",
         f"saving status: {st.session_state.get('_ws_status', 'not started')}",
         f"saved row exists: {'yes' if st.session_state.get('_ws_row_exists') else 'no'}",
         f"last saving error: {st.session_state.get('_ws_error') or 'none'}",
@@ -774,6 +790,39 @@ def save_status_text() -> str:
     return ""
 
 
+def legal_url(which: str) -> str:
+    """Public web address of the Terms ('terms') or Privacy Policy ('privacy') page."""
+    return f"{APP_URL.rstrip('/')}/?page={which}"
+
+
+def contact_markdown() -> str:
+    email = str(st.secrets.get("CONTACT_EMAIL", "") or "").strip()
+    if re.fullmatch(r"[^@\s()\[\]<>]+@[^@\s()\[\]<>]+\.[^@\s()\[\]<>]+", email):
+        return f"[{email}](mailto:{email})"
+    return "our contact email (which hasn't been set up yet)"
+
+
+def render_legal_page(which: str) -> None:
+    title = "Privacy Policy" if which == "privacy" else "Terms of Service"
+    st.title(title)
+    if legal_pages is None:
+        st.info("This page isn't available right now. Please check back soon.")
+        return
+    operator = str(st.secrets.get("OPERATOR_NAME", "") or "").strip() or "the VentureIQ team"
+    if which == "privacy":
+        text = legal_pages.privacy_markdown(
+            operator=operator, contact=contact_markdown(), updated=LEGAL_UPDATED,
+            cookie_name=LOGIN_COOKIE, cookie_days=LOGIN_COOKIE_DAYS, max_chat_messages=MAX_CHAT_MESSAGES,
+        )
+    else:
+        text = legal_pages.terms_markdown(
+            operator=operator, contact=contact_markdown(), updated=LEGAL_UPDATED,
+            free_starter=FREE_STARTER_PACKS, starter_price=STARTER_PACK_PRICE_AUD,
+            free_custom=FREE_CUSTOM_PACKS, custom_price=CUSTOM_PACK_PRICE_AUD,
+        )
+    st.markdown(text)
+
+
 def has_unsaved_work() -> bool:
     """True if signing out would lose something (there is work that is not safely saved)."""
     return has_session_work() and not is_work_saved()
@@ -867,6 +916,7 @@ def render_pack_paywall(product: str) -> None:
         if url:
             st.link_button(f"Pay ${info['price']} for another pack", url, use_container_width=True)
             st.caption("After you pay, your pack credit is added to your account. This can take a little while. Then press **Check my balance**.")
+            st.caption(f"By paying you agree to the [Terms of Service]({legal_url('terms')}).")
             if st.button("Check my balance", key=f"check_balance_{product}"):
                 st.session_state.setdefault("_pack_status", {}).pop(product, None)
                 st.rerun()
@@ -956,6 +1006,7 @@ def sign_out_dialog():
 @st.dialog("Sign in to VentureIQ")
 def login_dialog():
     st.write("Sign in to create and manage your VentureIQ work.")
+    st.caption(f"By continuing you agree to our [Terms of Service]({legal_url('terms')}) and [Privacy Policy]({legal_url('privacy')}).")
     if st.session_state.get("pending_chat_prompt"):
         st.caption("Your chat message is saved and will be sent once you sign in with email.")
     client = get_supabase()
@@ -1184,15 +1235,13 @@ with st.sidebar:
     if st.query_params.get("debug"):
         with st.expander("Sign-in diagnostics", expanded=True):
             st.code(debug_report(), language=None)
+    if "_nav_index" not in st.session_state:   # decided once per visit, so the menu keeps the same identity
+        _wanted = LEGAL_DEEP_LINKS.get(str(st.query_params.get("page", "")).lower())
+        st.session_state["_nav_index"] = NAV_PAGES.index(_wanted) if _wanted else 0
     page = st.radio(
         "Workspace",
-        [
-            "Dashboard",
-            "Create a Starter Pack",
-            "Custom Client Pack",
-            "Products & Pricing",
-            "Sales Tracker",
-        ],
+        NAV_PAGES,
+        index=st.session_state["_nav_index"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -1930,6 +1979,14 @@ elif page == "Sales Tracker":
         st.info("No sales recorded yet. Add a test sale only when you have actually received payment.")
 
 
+elif page == "Privacy Policy":
+    render_legal_page("privacy")
+
+
+elif page == "Terms of Service":
+    render_legal_page("terms")
+
+
 # -----------------------------
 # Footer
 # -----------------------------
@@ -1938,6 +1995,7 @@ st.caption(
     "VentureIQ Free Edition · Template-assisted planning tools · "
     "No paid AI API required. Review all content before sharing it with customers."
 )
+st.caption(f"[Terms of Service]({legal_url('terms')}) · [Privacy Policy]({legal_url('privacy')})")
 
 # Save anything that changed during this run, then show the saved / not-saved note.
 autosave_workspace()
