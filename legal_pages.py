@@ -32,7 +32,7 @@ This page explains what information VentureIQ collects, why we collect it, who w
 
 **Your account.** When you sign up or sign in we receive your email address. If you sign in with Google, GitHub or Discord, we also receive the basic details they share, such as your name or profile picture and an account ID. If you sign up with an email and password, your password is handled by our sign-in provider (Supabase) and stored in scrambled form. We never see it.
 
-**Your work.** When you are signed in, we save what you create and type so it is there when you come back: the details you enter for a Starter Pack or client plan and the packs we generate, your sales entries, and your most recent chat messages (up to {max_chat_messages}).
+**Your work.** When you are signed in, we save what you create and type so it is there when you come back: the details you enter for a Starter Pack or Custom Content Pack and the packs we generate, your sales entries, and your most recent chat messages (up to {max_chat_messages}).
 
 **Pack counts.** How many free and paid packs you have used or bought.
 

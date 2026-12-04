@@ -64,7 +64,7 @@ CUSTOM_PACK_PRICE_AUD = 12
 # optionally OPERATOR_NAME) in Streamlit secrets so the pages show who to contact.
 LEGAL_UPDATED = "2 December 2026"
 NAV_PAGES = [
-    "Dashboard", "Create a Starter Pack", "Custom Client Pack", "Products & Pricing", "Sales Tracker",
+    "Dashboard", "Create a Starter Pack", "Custom Content Pack", "Products & Pricing", "Sales Tracker",
     "Privacy Policy", "Terms of Service",
 ]
 LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   # ?page=privacy / ?page=terms
@@ -74,7 +74,7 @@ LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "packs-v3 (2026-12-04)"   # shown at the bottom of the sidebar
+APP_BUILD = "names-v1 (2026-12-04)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -996,7 +996,7 @@ def login_required_dialog():
 def sign_out_dialog():
     st.write(
         "Your latest work isn't saved to your account, so signing out will clear it: your "
-        "Starter Pack, client plan, sales entries and chat. Download anything you want to keep first."
+        "Starter Pack, Custom Content Pack, sales entries and chat. Download anything you want to keep first."
     )
     confirm_col, stay_col = st.columns(2)
     with confirm_col:
@@ -1192,7 +1192,7 @@ def build_service_proposal(
         f"Here's a closer look at {offer}. We'll explain what is included, who it may suit and where customers can find accurate details.",
     ]
     lines = [
-        f"# Custom Content Plan — {business}",
+        f"# Custom Content Pack — {business}",
         "",
         "## Project summary",
         f"- **Business type:** {business_type}",
@@ -1853,10 +1853,10 @@ elif page == "Create a Starter Pack":
 
 
 # -----------------------------
-# Custom client pack
+# Custom Content Pack
 # -----------------------------
-elif page == "Custom Client Pack":
-    st.title("Custom Client Pack")
+elif page == "Custom Content Pack":
+    st.title("Custom Content Pack")
     st.write("Prepare a starter content plan for a customer. Confirm the scope and price with them before starting paid work.")
     _pack_notice = st.session_state.pop("_pack_notice_custom", None)
     if _pack_notice:
@@ -1881,7 +1881,7 @@ elif page == "Custom Client Pack":
                 default=["Instagram", "Facebook"],
             )
             client_tone = st.selectbox("Writing tone", ["Friendly", "Professional", "Playful", "Calm and helpful"])
-        client_submit = st.form_submit_button("Create client draft", type="primary", use_container_width=True)
+        client_submit = st.form_submit_button("Create Custom Content Pack", type="primary", use_container_width=True)
 
     if client_submit:
         if not require_login():
@@ -1906,12 +1906,12 @@ elif page == "Custom Client Pack":
 
     if st.session_state.latest_client_pack:
         st.divider()
-        st.subheader("Your client draft")
+        st.subheader("Your Custom Content Pack")
         st.markdown(st.session_state.latest_client_pack)
         st.download_button(
-            "Download client plan (.md)",
+            "Download Custom Content Pack (.md)",
             data=st.session_state.latest_client_pack.encode("utf-8"),
-            file_name="ventureiq_custom_client_plan.md",
+            file_name="ventureiq_custom_content_pack.md",
             mime="text/markdown",
             use_container_width=True,
         )
