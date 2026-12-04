@@ -19,6 +19,11 @@ from product_builder import (
     build_blank_product_pack, build_calendar, build_captions, build_hooks,
     build_pack_markdown, build_starter_pack_pdf, csv_bytes,
 )
+try:
+    from product_builder import pdf_changes_text
+except ImportError:   # an older product_builder.py without this helper
+    def pdf_changes_text(pack) -> bool:
+        return False
 from auth_flow import PendingFlows, SessionStorage, flow_redirect_url
 
 try:
@@ -69,7 +74,7 @@ LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "legal-v1 (2026-12-02)"   # shown at the bottom of the sidebar
+APP_BUILD = "packs-v3 (2026-12-04)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -915,7 +920,7 @@ def render_pack_paywall(product: str) -> None:
         url = payment_url(product)
         if url:
             st.link_button(f"Pay ${info['price']} for another pack", url, use_container_width=True)
-            st.caption("After you pay, your pack credit is added to your account. This can take a little while. Then press **Check my balance**.")
+            st.caption("After you pay, your pack credit is added to your account. This can take a little while. When it's done, press **Check my balance**.")
             st.caption(f"By paying you agree to the [Terms of Service]({legal_url('terms')}).")
             if st.button("Check my balance", key=f"check_balance_{product}"):
                 st.session_state.setdefault("_pack_status", {}).pop(product, None)
@@ -1125,11 +1130,24 @@ def clean(value: str, fallback: str) -> str:
     return value if value else fallback
 
 
+def safe_pack_pdf(pack: Dict) -> bytes | None:
+    """The PDF, or None if it could not be built (so one odd pack can never crash the page)."""
+    try:
+        return build_starter_pack_pdf(pack)
+    except Exception:
+        logging.exception("Could not build the Starter Pack PDF")
+        return None
+
+
 def build_pack_zip(pack: Dict) -> bytes:
     """Bundle the polished PDF, editable CSV and Markdown source."""
     memory_file = io.BytesIO()
     with zipfile.ZipFile(memory_file, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("VentureIQ_30_Day_Social_Media_Starter_Pack.pdf", build_starter_pack_pdf(pack))
+        pdf = safe_pack_pdf(pack)
+        if pdf is not None:
+            archive.writestr("VentureIQ_30_Day_Social_Media_Starter_Pack.pdf", pdf)
+        else:
+            archive.writestr("PDF_NOT_AVAILABLE.txt", "The PDF could not be built for this pack. The CSV and notes files are included.\n")
         archive.writestr("30_day_content_calendar.csv", csv_bytes(pack["calendar"]))
         archive.writestr("starter_pack_editable_notes.md", build_pack_markdown(pack))
         archive.writestr(
@@ -1152,7 +1170,12 @@ def build_service_proposal(
     platforms: List[str],
     tone: str,
 ) -> str:
-    platform_text = ", ".join(platforms) if platforms else "the platform agreed with the client"
+    if not platforms:
+        platform_text = "the platform agreed with the client"
+    elif len(platforms) == 1:
+        platform_text = platforms[0]
+    else:
+        platform_text = ", ".join(platforms[:-1]) + " and " + platforms[-1]
     topics = [
         "Introduce the business and its offer",
         "Explain a problem the target customer may have",
@@ -1292,12 +1315,20 @@ def small_talk_reply(prompt: str) -> str | None:
     return None
 
 
+def _asks_about(question: str, *terms: str) -> bool:
+    """True if the question contains any term as a whole word (a plural -s/-es is fine).
+
+    This stops "plan" matching "plant", or "cost" matching "costume".
+    """
+    return any(re.search(rf"\b{re.escape(term)}(?:s|es)?\b", question) for term in terms)
+
+
 def ventureiq_reply(prompt: str) -> str:
     """Create guided replies locally using rules and the user's latest starter pack."""
     question = prompt.lower().strip()
     pack = st.session_state.get("latest_pack")
 
-    if any(word in question for word in ("caption", "write a post", "instagram post", "facebook post")):
+    if _asks_about(question, "caption", "write a post", "instagram post", "facebook post"):
         if pack and pack.get("captions"):
             captions = pack["captions"][:3]
             lines = [f"Here are three caption drafts from your latest **{pack['business']}** starter pack:"]
@@ -1314,7 +1345,7 @@ def ventureiq_reply(prompt: str) -> str:
             "3. Finish with one action, such as asking a question or inviting people to learn more."
         )
 
-    if any(word in question for word in ("calendar", "content plan", "post ideas", "content ideas", "what should i post")):
+    if _asks_about(question, "calendar", "content plan", "post idea", "content idea", "what should i post"):
         if pack and pack.get("calendar"):
             rows = pack["calendar"][:5]
             lines = [f"Here are the first five ideas from your **{pack['business']}** content calendar:"]
@@ -1336,7 +1367,7 @@ def ventureiq_reply(prompt: str) -> str:
             "Create a Starter Pack to generate a tailored 30-day calendar."
         )
 
-    if any(word in question for word in ("business idea", "ideas for a business", "start a business", "what business")):
+    if _asks_about(question, "business idea", "ideas for a business", "start a business", "what business"):
         return (
             "**A simple way to choose a business idea**\n\n"
             "1. Start with a problem people regularly need help solving.\n"
@@ -1349,7 +1380,7 @@ def ventureiq_reply(prompt: str) -> str:
             "a parent or guardian involved before taking orders or payments."
         )
 
-    if any(word in question for word in ("marketing", "promote", "more customers", "reach", "grow my", "followers")):
+    if _asks_about(question, "marketing", "promote", "promoting", "promotion", "more customers", "reach", "grow my", "growing my", "follower"):
         return (
             "**A practical marketing starting plan**\n\n"
             "- **Choose one audience:** describe who is most likely to need the offer.\n"
@@ -1360,7 +1391,7 @@ def ventureiq_reply(prompt: str) -> str:
             "Avoid promising results. Track what actually happens and adjust your next posts."
         )
 
-    if any(word in question for word in ("price", "pricing", "charge", "cost", "how much")):
+    if _asks_about(question, "price", "pricing", "charge", "charging", "cost", "how much"):
         return (
             "**A sensible way to think about pricing**\n\n"
             "1. List the time and work required to create the product.\n"
@@ -1372,7 +1403,7 @@ def ventureiq_reply(prompt: str) -> str:
             "Have a parent or guardian help review payment arrangements and any business obligations."
         )
 
-    if any(word in question for word in ("product description", "describe my product", "description")):
+    if _asks_about(question, "product description", "describe my product", "describe my digital product", "explain my product", "explain my digital product", "description"):
         if pack:
             return (
                 f"**Draft product description — {pack['business']}**\n\n"
@@ -1388,7 +1419,7 @@ def ventureiq_reply(prompt: str) -> str:
             "details to create a draft description."
         )
 
-    if any(word in question for word in ("strategy", "plan", "next step", "where do i start", "help me")):
+    if _asks_about(question, "strategy", "strategies", "plan", "planning", "next step", "where do i start", "help me"):
         return (
             "**Your next-step checklist**\n\n"
             "1. Choose one specific audience.\n"
@@ -1403,9 +1434,9 @@ def ventureiq_reply(prompt: str) -> str:
         "I can help with **business ideas, marketing plans, captions, content calendars, product descriptions "
         "and pricing basics**.\n\n"
         "Try asking something specific, such as:\n"
-        "- Give me five post ideas for a local cafe.\n"
+        "- What should I post this week?\n"
         "- Help me write an Instagram caption.\n"
-        "- How should I explain my digital product?\n"
+        "- Write a product description for my digital product.\n"
         "- Give me a simple marketing plan for a new business.\n\n"
         "This built-in assistant uses local rules and templates. Turn on web search in the chat panel to retrieve current public search results."
     )
@@ -1722,15 +1753,15 @@ elif page == "Create a Starter Pack":
     with st.form("starter_pack_form"):
         c1, c2 = st.columns(2)
         with c1:
-            business = st.text_input("Business or brand name", "Bright Bean Cafe")
-            business_type = st.text_input("What does the business do?", "local cafe")
-            audience = st.text_input("Who does it serve?", "people who live or work nearby")
+            business = st.text_input("Business or brand name", "Bright Bean Cafe", max_chars=80)
+            business_type = st.text_input("What does the business do?", "local cafe", max_chars=80)
+            audience = st.text_input("Who does it serve?", "people who live or work nearby", max_chars=120)
             platform = st.selectbox("Main platform", ["Instagram", "Facebook", "TikTok", "LinkedIn"])
         with c2:
-            offer = st.text_input("What is being promoted?", "coffee, brunch and takeaway")
-            benefit = st.text_input("Main customer benefit", "a convenient place to enjoy good coffee")
-            topic = st.text_input("Main content topic", "choosing a great coffee")
-            cta = st.text_input("Call to action", "Send us a message to find out more.")
+            offer = st.text_input("What is being promoted?", "coffee, brunch and takeaway", max_chars=150)
+            benefit = st.text_input("Main customer benefit", "a convenient place to enjoy good coffee", max_chars=150)
+            topic = st.text_input("Main content topic", "choosing a great coffee", max_chars=120)
+            cta = st.text_input("Call to action", "Send us a message to find out more.", max_chars=150)
         submitted = st.form_submit_button("Generate starter pack", type="primary", use_container_width=True)
 
     if submitted:
@@ -1784,16 +1815,24 @@ elif page == "Create a Starter Pack":
                 st.write(f"- {hook}")
 
         st.markdown("### Download your product")
+        pack_pdf = safe_pack_pdf(pack)
+        if pack_pdf is None:
+            st.warning("The PDF couldn't be built for this pack. The calendar and notes downloads still work. Try shorter answers and create the pack again.")
+        elif pdf_changes_text(pack):
+            st.info("The PDF can't show emoji or some non-Latin letters, so it leaves those out or simplifies them. The calendar (CSV) and notes keep your exact text.")
         d1, d2, d3 = st.columns(3)
         with d1:
-            st.download_button(
-                "Download polished PDF",
-                data=build_starter_pack_pdf(pack),
-                file_name="ventureiq_30_day_social_media_starter_pack.pdf",
-                mime="application/pdf",
-                type="primary",
-                use_container_width=True,
-            )
+            if pack_pdf is not None:
+                st.download_button(
+                    "Download polished PDF",
+                    data=pack_pdf,
+                    file_name="ventureiq_30_day_social_media_starter_pack.pdf",
+                    mime="application/pdf",
+                    type="primary",
+                    use_container_width=True,
+                )
+            else:
+                st.button("Download polished PDF", disabled=True, use_container_width=True)
         with d2:
             st.download_button(
                 "Download editable calendar",
@@ -1898,15 +1937,15 @@ elif page == "Products & Pricing":
         st.markdown("### Custom Content Pack")
         st.markdown(f"## ${CUSTOM_PACK_PRICE_AUD}")
         st.caption(f"First {FREE_CUSTOM_PACKS} free per account · then ${CUSTOM_PACK_PRICE_AUD} AUD per pack")
-        st.write("- Custom 30-day content plan")
-        st.write("- 12 tailored caption drafts")
-        st.write("- Content formats and creative briefs")
-        st.write("- One agreed revision")
+        st.write("- Content plan for one client business")
+        st.write("- Two-week schedule of 8 post ideas")
+        st.write("- 3 draft caption concepts")
+        st.write("- Delivery checklist and scope note")
     with p3:
         st.markdown("### Future VentureIQ Plus")
         st.markdown("## Not launched")
         st.caption("Do not charge for this until it exists")
-        st.write("- Customer accounts")
+        st.write("- Shared team projects")
         st.write("- Saved projects")
         st.write("- More planning tools")
         st.write("- Optional AI features later")
@@ -1976,7 +2015,7 @@ elif page == "Sales Tracker":
         else:
             st.caption("Download your records before closing or restarting the app; session entries may be cleared.")
     else:
-        st.info("No sales recorded yet. Add a test sale only when you have actually received payment.")
+        st.info("No sales recorded yet. Add a test entry above to try out the tracker.")
 
 
 elif page == "Privacy Policy":

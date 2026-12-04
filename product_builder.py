@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import csv
 import io
+import re
+import unicodedata
 from html import escape
 from typing import Dict, List
 
@@ -21,7 +23,7 @@ CALENDAR_BLUEPRINT = [
     ("Showcase", "Feature one offer", "Photo or product close-up", "Show one detail of {offer}. Explain what is included and where people can check the full details."),
     ("Community", "Ask your audience", "Story poll or question", "Ask {audience} a genuine question about {topic}. Invite replies without requesting private information."),
     ("Behind the scenes", "Show how it is made", "Short video", "Show a safe, appropriate part of the process behind {business}. Add context so viewers understand what they are seeing."),
-    ("Educate", "Answer a common question", "Carousel or talking video", "Answer a real question customers ask about {business_type}. If you are unsure of an answer, check it before posting."),
+    ("Educate", "Answer a common question", "Carousel or talking video", "Answer a real question customers ask about {a_business_type}. If you are unsure of an answer, check it before posting."),
     ("Trust", "Share your approach", "Photo with text", "Explain one value or standard that guides {business}. Use a specific example that is accurate and can be supported."),
     ("Educate", "A simple checklist", "Carousel", "Create a short checklist connected to {topic}. Keep each point brief and useful for {audience}."),
     ("Showcase", "Show the details", "Photo carousel", "Highlight materials, ingredients, steps or features of {offer}. Only include details that have been verified."),
@@ -49,11 +51,11 @@ CALENDAR_BLUEPRINT = [
 ]
 
 CAPTION_BLUEPRINTS = [
-    ("Business introduction", "Hello from {business}! We are a {business_type} for {audience}. We offer {offer}. Our focus is {benefit}. {cta}"),
-    ("Helpful tip", "A small tip about {topic}: [add one practical tip]. It can help {audience} make a more informed next step. Save this post for later. {cta}"),
+    ("Business introduction", "Hello from {business}! We are {a_business_type} for {audience}. We offer {offer}. Our focus is {benefit}. {cta}"),
+    ("Helpful tip", "A small tip about {topic}: [add one practical tip]. It can help {audience} take a more informed next step. Save this post for later. {cta}"),
     ("Offer overview", "Here is a closer look at {offer}. [Explain what is included, who it may suit and any important conditions.] Find the details before deciding. {cta}"),
     ("Frequently asked question", "Question: [add a real question customers ask about {topic}]. Answer: [give a clear, checked answer]. Need another detail? {cta}"),
-    ("Behind the scenes", "A little look behind the scenes at {business}. [Describe what is happening and why it matters.] We enjoy helping {audience} with {benefit}. {cta}"),
+    ("Behind the scenes", "A little look behind the scenes at {business}. [Describe what is happening and why it matters.] We enjoy helping {audience}. Our focus is {benefit}. {cta}"),
     ("Customer problem", "Not sure where to begin with {topic}? Start by [add a simple first step]. At {business}, we offer {offer} for {audience}. {cta}"),
     ("Checklist", "Keep this mini-checklist for {topic}: 1) [first check] 2) [second check] 3) [third check]. Adjust it to your own needs and check the details. {cta}"),
     ("Product detail", "One detail worth knowing about {offer}: [describe a verified feature or detail]. Here is why it may matter to {audience}: [explain]. {cta}"),
@@ -67,7 +69,7 @@ HOOK_BLUEPRINTS = [
     "A beginner-friendly guide to {topic}",
     "Three things to check before choosing {offer}",
     "One small way to make {topic} easier",
-    "A question people often ask about {business_type}",
+    "A question people often ask about {a_business_type}",
     "Behind the scenes at {business}",
     "Save this simple checklist for later",
     "What is included in {offer}?",
@@ -86,14 +88,52 @@ def _clean(value: str, fallback: str) -> str:
     return (value or "").strip() or fallback
 
 
+MAX_FIELD_CHARS = 500   # a safety limit on any one answer; the app also limits what people can type
+
+
+def _limit(value, max_chars: int = MAX_FIELD_CHARS) -> str:
+    text = str(value if value is not None else "")
+    return text if len(text) <= max_chars else text[: max_chars - 1].rstrip() + "\u2026"
+
+
+def _a_or_an(phrase: str) -> str:
+    """'a' or 'an' for the phrase that follows (a simple rule of thumb, right for almost every business type)."""
+    words = phrase.strip().lower().split()
+    word = words[0] if words else ""
+    if word in {"a", "an", "the"}:
+        return ""          # they already typed an article, so don't add a second one
+    if not word or not word[0].isalnum():
+        return "a"
+    if word.startswith(("hour", "honest", "honour", "honor", "heir")):
+        return "an"
+    if word.startswith(("uni", "use", "usu", "uti", "eu", "one", "once")):
+        return "a"
+    if word[0] in "aeiou":
+        return "an"
+    if word[0] == "8" or word.startswith(("11", "18")):
+        return "an"
+    return "a"
+
+
+def _with_article(phrase: str) -> str:
+    article = _a_or_an(phrase)
+    return f"{article} {phrase.strip()}".strip()
+
+
+def _fields(**values: str) -> Dict[str, str]:
+    """Limit every answer, and add the 'a/an + business type' form the templates use."""
+    limited = {key: _limit(value) for key, value in values.items()}
+    if "business_type" in limited:
+        limited["a_business_type"] = _with_article(limited["business_type"])
+    return limited
+
+
 def build_calendar(business: str, business_type: str, audience: str, offer: str, benefit: str, topic: str, cta: str) -> List[Dict[str, str]]:
+    fields = _fields(business=business, business_type=business_type, audience=audience, offer=offer, benefit=benefit, topic=topic, cta=cta)
     rows = []
     for day, (pillar, idea, format_name, prompt) in enumerate(CALENDAR_BLUEPRINT, start=1):
-        prompt = prompt.format(
-            business=business, business_type=business_type, audience=audience,
-            offer=offer, benefit=benefit, topic=topic
-        )
-        action = cta if pillar in {"Offer", "Showcase"} else "Invite a relevant comment, save or question."
+        prompt = prompt.format(**fields)
+        action = fields["cta"] if pillar in {"Offer", "Showcase"} else "Invite a relevant comment, save or question."
         rows.append({
             "Day": day,
             "Content pillar": pillar,
@@ -106,20 +146,16 @@ def build_calendar(business: str, business_type: str, audience: str, offer: str,
 
 
 def build_captions(business: str, business_type: str, audience: str, offer: str, benefit: str, topic: str, cta: str) -> List[Dict[str, str]]:
+    fields = _fields(business=business, business_type=business_type, audience=audience, offer=offer, benefit=benefit, topic=topic, cta=cta)
     result = []
     for title, template in CAPTION_BLUEPRINTS:
-        caption = template.format(
-            business=business, business_type=business_type, audience=audience,
-            offer=offer, benefit=benefit, topic=topic, cta=cta
-        )
-        result.append({"Caption type": title, "Draft caption": caption})
+        result.append({"Caption type": title, "Draft caption": template.format(**fields)})
     return result
 
 
 def build_hooks(business: str, business_type: str, audience: str, offer: str, topic: str) -> List[str]:
-    return [hook.format(business=business, business_type=business_type, audience=audience, offer=offer, topic=topic) for hook in HOOK_BLUEPRINTS]
-
-
+    fields = _fields(business=business, business_type=business_type, audience=audience, offer=offer, topic=topic)
+    return [hook.format(**fields) for hook in HOOK_BLUEPRINTS]
 
 
 def build_blank_product_pack() -> Dict:
@@ -186,8 +222,45 @@ def csv_bytes(rows: List[Dict]) -> bytes:
     return output.getvalue().encode("utf-8-sig")
 
 
-def _para(text: str, style: ParagraphStyle) -> Paragraph:
-    return Paragraph(escape(str(text)).replace("\n", "<br/>"), style)
+PDF_TEXT_FIELDS = ("business", "business_type", "audience", "platform", "offer", "benefit", "topic", "cta")
+
+
+def _pdf_text(value) -> str:
+    """Make text safe for the PDF's built-in font, which cannot draw emoji or non-Latin letters (they
+    would show as empty boxes). Letters with extra marks are simplified (for example ơ becomes o);
+    anything else the font can't draw is left out. The CSV and notes downloads keep the exact text."""
+    out = []
+    for char in str(value if value is not None else ""):
+        try:
+            char.encode("cp1252")
+            out.append(char)
+            continue
+        except UnicodeEncodeError:
+            pass
+        simplified = "".join(c for c in unicodedata.normalize("NFKD", char) if not unicodedata.combining(c))
+        for c in simplified:
+            try:
+                c.encode("cp1252")
+                out.append(c)
+            except UnicodeEncodeError:
+                pass
+    cleaned = "".join(out)
+    if cleaned != str(value if value is not None else ""):
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()   # tidy the gap left where something was removed
+    return cleaned
+
+
+def pdf_changes_text(pack: Dict) -> bool:
+    """True if the PDF has to simplify or leave out some of the person's characters."""
+    return any(_pdf_text(pack.get(key, "")) != str(pack.get(key, "") or "") for key in PDF_TEXT_FIELDS)
+
+
+def _esc(value, max_chars: int = 1200) -> str:
+    return escape(_limit(_pdf_text(value), max_chars))
+
+
+def _para(text: str, style: ParagraphStyle, max_chars: int = 1200) -> Paragraph:
+    return Paragraph(_esc(text, max_chars).replace("\n", "<br/>"), style)
 
 
 def _rich_para(markup: str, style: ParagraphStyle) -> Paragraph:
@@ -201,7 +274,7 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
     page_size = landscape(A4)
     doc = SimpleDocTemplate(
         buff, pagesize=page_size, rightMargin=36, leftMargin=36,
-        topMargin=48, bottomMargin=42, title=f"{pack['business']} - VentureIQ Social Media Starter Pack",
+        topMargin=48, bottomMargin=42, title=_pdf_text(f"{pack['business']} - VentureIQ Social Media Starter Pack"),
         author="VentureIQ Studio", subject="30-day social media planning workbook",
     )
     navy = colors.HexColor("#10172A")
@@ -269,8 +342,8 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
             _para("INCLUDES", styles["CoverEyebrow"]),
         ],
         [
-            _rich_para(f"<b>{escape(pack['business'])}</b><br/>{escape(pack['business_type'])}", styles["CoverSub"]),
-            _rich_para(f"<b>{escape(pack['platform'])}</b><br/>30 content prompts", styles["CoverSub"]),
+            _rich_para(f"<b>{_esc(pack['business'], 120) or 'Your business'}</b><br/>{_esc(pack['business_type'], 120)}", styles["CoverSub"]),
+            _rich_para(f"<b>{_esc(pack['platform'], 60)}</b><br/>30 content prompts", styles["CoverSub"]),
             _rich_para("30-day calendar<br/>12 caption drafts<br/>15 post hooks", styles["CoverSub"]),
         ],
     ], colWidths=[245, 225, 245])
@@ -310,7 +383,7 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
     ]))
     story.append(snapshot)
     story.append(Spacer(1, 12))
-    story.append(_para("Five content pillars", styles["SubSection"]))
+    story.append(_para("Five main content pillars", styles["SubSection"]))
     pillar_rows = [
         [_para("EDUCATE", styles["CardTitle"]), _para("SHOWCASE", styles["CardTitle"]), _para("TRUST", styles["CardTitle"]), _para("COMMUNITY", styles["CardTitle"]), _para("OFFER", styles["CardTitle"])],
         [_para("Explain useful ideas, answer questions and share practical tips.", styles["CardBody"]),
@@ -328,6 +401,8 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
     ]))
     story.append(pillar_table)
     story.append(Spacer(1, 10))
+    story.append(_para("Some days are also labelled Introduce, Behind the scenes or Review: these open the month, show the business at work and ask for feedback.", styles["Muted"]))
+    story.append(Spacer(1, 4))
     story.append(_para("A sustainable plan is better than an unrealistic one. You can spread the 30 ideas across more than 30 days or skip any idea that does not suit the business.", styles["Muted"]))
     story.append(PageBreak())
 
@@ -344,7 +419,7 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
                 _para(row["Content pillar"], styles["TableCell"]),
                 _para(row["Post idea"], styles["TableCell"]),
                 _para(row["Format"], styles["TableCell"]),
-                _rich_para(escape(row["Creative brief"]) + "<br/><b>CTA:</b> " + escape(row["Suggested CTA"]), styles["TableCell"]),
+                _rich_para(_esc(row["Creative brief"], 900) + "<br/><b>CTA:</b> " + _esc(row["Suggested CTA"], 400), styles["TableCell"]),
             ])
         calendar_table = Table(table_data, colWidths=[36, 75, 112, 85, 460], repeatRows=1)
         calendar_table.setStyle(TableStyle([
@@ -368,7 +443,7 @@ def build_starter_pack_pdf(pack: Dict) -> bytes:
         for caption in chunk:
             card_rows.append([
                 _para(caption["Caption type"], styles["CardTitle"]),
-                _para(caption["Draft caption"], styles["CardBody"]),
+                _para(caption["Draft caption"], styles["CardBody"], 1500),
             ])
         caption_table = Table(card_rows, colWidths=[145, 569])
         caption_table.setStyle(TableStyle([
