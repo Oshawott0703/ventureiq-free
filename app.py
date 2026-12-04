@@ -60,6 +60,14 @@ STARTER_PACK_PRICE_AUD = 10
 FREE_CUSTOM_PACKS = 2
 CUSTOM_PACK_PRICE_AUD = 12
 
+# Sales Tracker: the amount box fills in with the product's price (read from the prices above,
+# so it can never drift). "Other" has no set price, so it starts at 0 for the person to fill in.
+SALES_PRODUCTS = {
+    "Social Media Starter Pack": float(STARTER_PACK_PRICE_AUD),
+    "Custom Content Pack": float(CUSTOM_PACK_PRICE_AUD),
+    "Other": 0.0,
+}
+
 # Terms of Service and Privacy Policy (text lives in legal_pages.py). Set CONTACT_EMAIL (and
 # optionally OPERATOR_NAME) in Streamlit secrets so the pages show who to contact.
 LEGAL_UPDATED = "2 December 2026"
@@ -74,7 +82,7 @@ LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "names-v1 (2026-12-04)"   # shown at the bottom of the sidebar
+APP_BUILD = "sales-v1 (2026-12-04)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -1979,10 +1987,17 @@ elif page == "Products & Pricing":
 elif page == "Sales Tracker":
     st.title("Sales Tracker")
     st.write("Prototype tracker for fictional test entries only. Do not enter real customer details, payment details or sensitive financial records here.")
+    # The product is chosen OUTSIDE the form, because a form only refreshes when it is submitted.
+    # Out here, changing it refreshes the page, and the amount below fills in with that product's price.
+    product = st.selectbox("Product or service", list(SALES_PRODUCTS), key="sales_product")
     with st.form("sales_form"):
         sale_date = st.date_input("Sale date", value=date.today())
-        product = st.selectbox("Product or service", ["Social Media Starter Pack", "Custom Content Pack", "Other"])
-        amount = st.number_input("Amount received (AUD)", min_value=0.0, value=float(STARTER_PACK_PRICE_AUD), step=1.0)
+        # The key includes the product, so each product gets its own amount box starting at its own price.
+        amount = st.number_input(
+            "Amount received (AUD)", min_value=0.0, value=SALES_PRODUCTS[product], step=1.0,
+            key=f"sales_amount_{product}",
+            help="Filled in with the product's price. Change it if the sale was for a different amount.",
+        )
         reference = st.text_input("Order reference (optional)", "Example order 001")
         add_sale = st.form_submit_button("Add sale", type="primary", use_container_width=True)
 
