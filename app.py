@@ -82,7 +82,7 @@ LEGAL_DEEP_LINKS = {"privacy": "Privacy Policy", "terms": "Terms of Service"}   
 LOGIN_COOKIE = "viq_session"
 LOGIN_COOKIE_DAYS = 14
 
-APP_BUILD = "sales-v1 (2026-12-04)"   # shown at the bottom of the sidebar
+APP_BUILD = "chat-v1 (2026-12-04)"   # shown at the bottom of the sidebar
 
 # Logos for the sign-in buttons (inline SVG, so no image files are needed).
 # GitHub uses currentColor so it stays readable on light and dark themes.
@@ -1316,7 +1316,7 @@ def small_talk_reply(prompt: str) -> str | None:
     if word_set & _GREETING_ANCHORS and word_set <= _GREETING_WORDS:
         return (
             "Hi there! 👋 I'm the VentureIQ assistant. I can help with business ideas, marketing plans, "
-            "captions, content calendars and pricing basics. What would you like to work on?"
+            "captions, hooks, hashtags, bios, content calendars and pricing basics. What would you like to work on?"
         )
     if word_set & _OKAY_ANCHORS and word_set <= _OKAY_WORDS:
         return "Great! Ask me anything else about business ideas, captions, content plans or pricing."
@@ -1331,10 +1331,135 @@ def _asks_about(question: str, *terms: str) -> bool:
     return any(re.search(rf"\b{re.escape(term)}(?:s|es)?\b", question) for term in terms)
 
 
+def _sentence(text) -> str:
+    """Text finished with a full stop, unless it already ends with . ! or ?"""
+    text = str(text or "").strip()
+    return text if not text or text[-1] in ".!?" else text + "."
+
+
+def _first_position(question: str, *terms: str):
+    """Where the earliest of these whole-word terms appears in the question, or None if none do."""
+    spots = []
+    for term in terms:
+        match = re.search(rf"\b{re.escape(term)}(?:s|es)?\b", question)
+        if match:
+            spots.append(match.start())
+    return min(spots) if spots else None
+
+
+def _hashtag_ideas(pack: dict) -> list:
+    """Starting-point hashtags built from a pack's business details (letters and numbers only)."""
+
+    def make(text, brand=False):
+        words = re.findall(r"[A-Za-z0-9]+", str(text or ""))
+        if not words or len(words) > (4 if brand else 2):
+            return None
+        joined = "".join(w[:1].upper() + w[1:] for w in words) if brand else "".join(words).lower()
+        if not (3 <= len(joined) <= 30) or not re.search(r"[A-Za-z]", joined):
+            return None
+        return "#" + joined
+
+    pieces = [(pack.get("business"), True), (pack.get("business_type"), False)]
+    pieces += [(part, False) for part in re.split(r",|&|\band\b", str(pack.get("offer") or ""), flags=re.I)]
+    tags, seen = [], set()
+    for text, brand in pieces:
+        tag = make(text, brand)
+        if tag and tag.lower() not in seen:
+            seen.add(tag.lower())
+            tags.append(tag)
+    return tags[:6]
+
+
 def ventureiq_reply(prompt: str) -> str:
     """Create guided replies locally using rules and the user's latest starter pack."""
     question = prompt.lower().strip()
     pack = st.session_state.get("latest_pack")
+
+    # Hooks, hashtags, bios and captions can come up together ("write a caption with hashtags"),
+    # so whichever one the person mentions first decides which answer they get.
+    spots = {
+        "hook": _first_position(question, "hook"),
+        "hashtag": _first_position(question, "hashtag", "hash tag"),
+        "bio": _first_position(question, "bio", "profile description", "about section"),
+        "caption": _first_position(question, "caption", "write a post", "instagram post", "facebook post"),
+    }
+    found = {name: spot for name, spot in spots.items() if spot is not None}
+    topic = min(found, key=found.get) if found else None
+
+    if topic == "hook":
+        intro = (
+            "A **hook** is the first line of a post, or the first couple of seconds of a video. "
+            "It's what makes someone stop and keep reading or watching, so it should be clear and honest."
+        )
+        hooks = []
+        if pack and isinstance(pack.get("hooks"), list):
+            hooks = [str(h) for h in pack["hooks"][:5] if str(h).strip()]
+        if hooks:
+            return (
+                f"{intro}\n\nHere are five hooks from your **{pack['business']}** starter pack:\n\n"
+                + "\n".join(f"- {hook}" for hook in hooks)
+                + f"\n\nYour full list of {len(pack['hooks'])} hooks is in **Create a Starter Pack**. After the hook, "
+                "deliver what it promised, and avoid clickbait or claims you can't support."
+            )
+        return (
+            f"{intro}\n\n**Easy hook styles to try:**\n\n"
+            "- **A question:** \"Not sure where to begin with [your topic]?\"\n"
+            "- **A useful promise:** \"Three things to check before choosing [your offer]\"\n"
+            "- **Myth versus fact:** \"Myth versus fact: [your topic]\"\n"
+            "- **Behind the scenes:** \"Behind the scenes at [your business]\"\n"
+            "- **A checklist:** \"Save this simple checklist for later\"\n\n"
+            "After the hook, deliver what it promised, and avoid clickbait or claims you can't support. "
+            "Create a Starter Pack to get 15 hooks written around your business."
+        )
+
+    if topic == "hashtag":
+        tags = _hashtag_ideas(pack) if pack else []
+        text = ""
+        if tags:
+            text += (
+                f"Here are some starting-point hashtags for **{pack['business']}**:\n\n"
+                + " ".join(f"`{tag}`" for tag in tags)
+                + "\n\nAdd one that names your suburb or town, and check each tag before you use it.\n\n"
+            )
+        text += (
+            "**How to choose hashtags**\n\n"
+            "- **Keep them relevant.** Pick tags that describe the post and the business, not whatever is trending.\n"
+            "- **Mix a few kinds.** One broad tag (your industry), one for the specific offer or topic, "
+            "one local (your suburb or town) and your own brand tag.\n"
+            "- **Use a small number.** A handful of well-chosen tags is easier to keep relevant than a long list, "
+            "and each platform's advice changes, so check its current guidance.\n"
+            "- **Check before you use one.** Search the tag first to make sure it means what you think and isn't "
+            "used for unrelated or inappropriate content.\n"
+            "- **Reuse and adjust.** Keep a short list that suits the business instead of pasting the same block on every post.\n\n"
+            "Hashtags can help people find a post, but they don't guarantee reach."
+        )
+        if not tags:
+            text += " Create a Starter Pack and ask again, and I'll suggest tags based on your business details."
+        return text
+
+    if topic == "bio":
+        limit_note = "Bios have short character limits that differ by platform, so check the limit and trim it to fit."
+        if pack:
+            business = str(pack.get("business") or "").strip()
+            who = " for ".join(
+                part for part in (str(pack.get("business_type") or "").strip(), str(pack.get("audience") or "").strip()) if part
+            )
+            sentences = (_sentence(who), _sentence(pack.get("offer")), _sentence(pack.get("cta")))
+            rest = " ".join(part[:1].upper() + part[1:] for part in sentences if part)
+            draft = f"{business} · {rest}".strip(" ·")
+            return (
+                f"**A bio draft for {business}**\n\n> {draft}\n\n"
+                "Edit it so it's accurate and sounds like the real business. " + limit_note
+            )
+        return (
+            "**A simple bio formula**\n\n"
+            "1. **Who it's for:** say who you help, in a few words.\n"
+            "2. **What you offer:** one clear line about the product or service.\n"
+            "3. **Why it's useful:** one genuine benefit, with no promises you can't keep.\n"
+            "4. **Next step:** tell people what to do, such as \"Message us to order\".\n\n"
+            "**Fill-in template:** `[Business name] · [what you do] for [who you help] · [next step]`\n\n"
+            "Create a Starter Pack and ask again, and I'll draft a bio from your business details. " + limit_note
+        )
 
     if _asks_about(question, "caption", "write a post", "instagram post", "facebook post"):
         if pack and pack.get("captions"):
@@ -1439,11 +1564,14 @@ def ventureiq_reply(prompt: str) -> str:
         )
 
     return (
-        "I can help with **business ideas, marketing plans, captions, content calendars, product descriptions "
-        "and pricing basics**.\n\n"
+        "I can help with **business ideas, marketing plans, captions, hooks, hashtags, bios, content calendars, "
+        "product descriptions and pricing basics**.\n\n"
         "Try asking something specific, such as:\n"
         "- What should I post this week?\n"
         "- Help me write an Instagram caption.\n"
+        "- What is a hook?\n"
+        "- Suggest hashtags for my business.\n"
+        "- Help me write an Instagram bio.\n"
         "- Write a product description for my digital product.\n"
         "- Give me a simple marketing plan for a new business.\n\n"
         "This built-in assistant uses local rules and templates. Turn on web search in the chat panel to retrieve current public search results."
